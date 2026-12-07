@@ -13,3 +13,5 @@ POST 请求使用 application/json 和固定 Content-Length，最多 256 KiB。�
 
 只有明确声明可重放的动作才使用 Idempotency-Key。业务读取始终重新读取状态或权限。
 审计接口只返回动作、时间和输入摘要。
+
+`adjudicate-tactile-loans` 在一个事务里同时裁决 2–4 份仍处于 `review` 且共享同一服务窗口的交接单：每份按自己开放时刻可见的现场事实重算，可用资源在各站之间一次性分配（轻件让出宽位、只进宽位的重件保留宽位），无成套候选的站点随结构化 `reason` 退回。该动作不接受 Idempotency-Key，重复提交会因交接单已离开 `review` 而返回 409，不会产生第二条审批事件。

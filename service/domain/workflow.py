@@ -30,6 +30,10 @@ def transition(db, data):
     return handoffs.transition(db, data, rules)
 
 
+def adjudicate(db, data):
+    return handoffs.adjudicate(db, data, rules)
+
+
 ACTIONS = {
     "stage-tactile-replicas": stage,
     "publish-tactile-inventory": feeds.publish,
@@ -37,6 +41,7 @@ ACTIONS = {
     "recommend-tactile-cargo": recommend,
     "open-tactile-loan": handoffs.open_review,
     "review-tactile-loan": transition,
+    "adjudicate-tactile-loans": adjudicate,
     "inspect-proposal": planning.inspect,
     "recheck-proposal": recheck,
     "list-proposals": planning.review_queue,

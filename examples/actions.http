@@ -137,3 +137,21 @@ Content-Type: application/json
   "install_seconds": 300,
   "open_at": 1796681800
 }
+
+###
+
+# Joint adjudication of two open reviews that recorded the same light piece.
+# The wide station falls back to the wide-only heavy piece instead of hoarding
+# the shared one. Both handoffs must share one service window. Expected HTTP 200.
+POST {{base}}/v1/actions/adjudicate-tactile-loans
+Content-Type: application/json
+
+{
+  "handoffs": [
+    "wide-review",
+    "narrow-review"
+  ],
+  "actor": "op-mira",
+  "at": 1796680400,
+  "note": "一起裁决两份共享轻件的站点安排"
+}

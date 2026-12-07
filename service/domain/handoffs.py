@@ -6,6 +6,15 @@ from ..errors import ServiceError
 from . import feeds, planning
 
 
+UNAVAILABLE_REASONS = {
+    "window_started": "service_window_started",
+    "feed_changed": "source_publication_changed",
+    "no_longer_recommended": "no_replica_set_still_fits",
+    "evidence_changed": "recorded_evidence_moved",
+    "capacity_taken": "resource_already_booked",
+}
+
+
 STATES = {"review": {"approve": "approved", "reject": "declined", "cancel": "cancelled"},
           "approved": {"complete": "completed", "cancel": "cancelled"},
           "declined": {}, "cancelled": {}, "completed": {}}
@@ -145,3 +154,141 @@ def conflicts(db, data):
         target = feeds.token(data["subject"], "subject")
         claimed = [item for item in claimed if item["subject"] == target]
     return {"start_at": start, "end_at": end, "claims": claimed}
+
+
+def _adjudication_token(value, name):
+    if not isinstance(value, list) or not 2 <= len(value) <= 4:
+        raise ValueError(f"{name} must list 2–4 handoffs")
+    return [feeds.token(item, name[:-1]) for item in value]
+
+
+def _live_options(db, plan, rules, booked, at):
+    """Recompute the still-valid sets for one plan, using facts visible at opening time."""
+    query = json.loads(plan["request"])
+    active, options, _omissions = planning.evaluate(
+        db, rules, query, at, plan["start_at"], plan["end_at"], booked)
+    return options
+
+
+def adjudicate(db, data, rules):
+    """Resolve duplicate placements across pending handoffs in one decision.
+
+    The handoffs are judged together rather than in arrival order: a replica that
+    only fits the wide station keeps that station and the lighter replica yields
+    to another feasible slot. A handoff with no surviving set is declined with a
+    reason; the surviving station keeps its booking.
+    """
+    feeds.fields(data, ("handoffs", "actor", "at", "note"))
+    identities = _adjudication_token(data["handoffs"], "handoffs")
+    if len(set(identities)) != len(identities):
+        raise ValueError("Adjudication cannot name the same handoff twice")
+    actor = feeds.token(data["actor"], "actor")
+    at = feeds.timestamp(data["at"], "at")
+    note = feeds.text(data["note"], "note", 200)
+    reviews = [get(db, identity) for identity in identities]
+    for review in reviews:
+        if review["state"] != "review":
+            raise ServiceError(409, "handoff_decided",
+                               "Only handoffs still in review can be adjudicated together")
+        if review["opened_by"] == actor:
+            raise ServiceError(422, "second_review_required",
+                               "Adjudication must be performed by another operator")
+        if at < review["touched_at"]:
+            raise ServiceError(409, "clock_conflict",
+                               "Adjudication predates the opening of one handoff")
+    plans = {review["plan_id"]: planning.get(db, review["plan_id"]) for review in reviews}
+    window = {(plan["start_at"], plan["end_at"]) for plan in plans.values()}
+    if len(window) != 1:
+        raise ValueError("Adjudication only covers handoffs sharing one service window")
+    start_at, end_at = next(iter(window))
+    if at > start_at:
+        raise ServiceError(409, "window_started",
+                           "Adjudication must complete before the service window starts")
+    booked = occupied(db, start_at, end_at)
+    records = {}
+    for review in reviews:
+        plan = plans[review["plan_id"]]
+        validity, _recorded = planning.recheck(
+            db, plan, review["option_id"], review["touched_at"], rules, booked)
+        # Every handoff is judged against the facts visible at its own opening time,
+        # so a record that is still current also keeps its other live sets and can
+        # yield the shared replica to a station with no alternative.
+        options = _live_options(db, plan, rules, booked, review["touched_at"])
+        reason = None if validity == "current" else UNAVAILABLE_REASONS.get(validity, validity)
+        records[review["id"]] = {"review": review, "plan": plan, "validity": validity,
+                                 "options": options, "had_live_set": bool(options),
+                                 "reason": reason, "chosen": None}
+
+    # Handoffs whose recorded set no longer stands are parked first so the remaining
+    # stations arbitrate over the live resource pool.
+    pending = [item for item in records.values() if item["options"]]
+    granted_subjects = set()
+
+    def subjects(option):
+        return {entry["subject"] for entry in option["claims"]}
+
+    def free_option(entry):
+        for option in sorted(entry["options"], key=lambda candidate: (len(candidate["claims"]),
+                                                                      candidate["id"])):
+            if not (subjects(option) & granted_subjects):
+                return option
+        return None
+
+    while pending:
+        # The station with the fewest live alternatives cannot yield; it secures its
+        # set first, which makes a wide-only (heavy) replica keep the wide station.
+        entry = min(pending, key=lambda item: (len(item["options"]), item["review"]["touched_at"],
+                                               item["review"]["id"]))
+        option = free_option(entry)
+        pending.remove(entry)
+        if option is None:
+            # This station has no set left after the earlier grants; leave it declined
+            # but keep arbitrating the stations that still have a free alternative.
+            continue
+        entry["chosen"] = option
+        granted_subjects |= subjects(option)
+        for other in pending:
+            other["options"] = [candidate for candidate in other["options"]
+                                if not (subjects(candidate) & granted_subjects)]
+
+    results = []
+    approved, declined = 0, 0
+    for identity in identities:
+        entry = records[identity]
+        review, plan = entry["review"], entry["plan"]
+        chosen = entry["chosen"]
+        recorded_id = review["option_id"]
+        if chosen is None:
+            if entry["validity"] != "current":
+                code = entry["reason"]
+            elif entry["had_live_set"]:
+                code = "station_set_lost_to_shared_resource"
+            else:
+                code = "no_replica_set_still_fits"
+            detail = {"handoff": identity, "outcome": "declined", "reason": code,
+                      "validity": entry["validity"], "recorded_option_id": recorded_id,
+                      "station_assignment": planning.selected(plan, recorded_id)["evidence"]
+                      .get("station_assignment", {})}
+            declined += 1
+            following = "declined"
+        else:
+            following = "approved"
+            detail = {"handoff": identity, "outcome": "approved", "validity": entry["validity"],
+                      "recorded_option_id": recorded_id, "option_id": chosen["id"],
+                      "yielded_recorded_set": chosen["id"] != recorded_id,
+                      "station_assignment": chosen["evidence"]["station_assignment"],
+                      "claims": chosen["claims"]}
+            approved += 1
+        sequence = review["sequence"] + 1
+        db.execute("UPDATE work_handoffs SET state=?, sequence=?, touched_at=? WHERE id=?",
+                   (following, sequence, at, identity))
+        db.execute("INSERT INTO work_transitions VALUES (?, ?, ?, ?, ?, ?, ?)",
+                   (identity, sequence, "adjudicate", actor, at, note, following))
+        if following == "approved":
+            db.executemany("INSERT INTO work_claims VALUES (?, ?, ?, ?)",
+                           [(identity, item["subject"], item["start_at"], item["end_at"])
+                            for item in chosen["claims"]])
+        results.append(detail)
+
+    return {"window": {"start_at": start_at, "end_at": end_at}, "decided_at": at,
+            "approved": approved, "declined": declined, "results": results}
